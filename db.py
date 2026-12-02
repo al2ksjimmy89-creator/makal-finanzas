@@ -181,6 +181,15 @@ CREATE TABLE IF NOT EXISTS presupuesto (
     pct REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (cliente_id, concepto)
 );
+-- Cambios de presupuesto o meta desde un mes (ej. desde 2026-08 la mano de obra sube por un aumento).
+-- concepto: 'Materia Prima', 'Mano de Obra' o 'Utilidad'. Rige desde ese mes hasta el siguiente cambio.
+CREATE TABLE IF NOT EXISTS presupuesto_vigencia (
+    cliente_id INTEGER NOT NULL REFERENCES clientes(id),
+    desde TEXT NOT NULL,               -- AAAA-MM
+    concepto TEXT NOT NULL,
+    pct REAL NOT NULL,
+    PRIMARY KEY (cliente_id, desde, concepto)
+);
 CREATE TABLE IF NOT EXISTS empleados (
     id INTEGER PRIMARY KEY,
     cliente_id INTEGER NOT NULL REFERENCES clientes(id),
@@ -201,7 +210,8 @@ CREATE TABLE IF NOT EXISTS novedades_rol (
     periodo TEXT NOT NULL,
     dias REAL,                         -- vacío = automático
     descuento REAL,                    -- descuento del mes escrito en la nómina (vacío = cuotas)
-    extras REAL DEFAULT 0,             -- horas extras u otros pagos
+    extras REAL DEFAULT 0,             -- otros pagos del mes
+    horas_sup REAL,                    -- horas suplementarias al 50% (1.5 = 4 h, 2 = 8 h en la asistencia)
     sueldo REAL,                       -- se llena al cerrar el mes (sueldo de ese mes)
     bono REAL,                         -- se llena al cerrar el mes (bono pagado ese mes)
     observacion TEXT,
@@ -472,6 +482,7 @@ def inicializar():
     _asegurar_columna(con, "novedades_rol", "descuento", "REAL")      # descuento escrito en la tabla de nómina
     _asegurar_columna(con, "roles_cerrados", "dias_base", "REAL")     # días que tuvo el mes al cerrarlo
     _asegurar_columna(con, "proveedores", "dias_cobertura", "INTEGER")
+    _asegurar_columna(con, "novedades_rol", "horas_sup", "REAL")
     _asegurar_columna(con, "proveedores", "grupo_control", "TEXT")
     for nombre, dias, grupo in PEDIDOS_PROVEEDORES:  # solo si aún no se configuró a mano
         con.execute("UPDATE proveedores SET dias_cobertura=? WHERE nombre=? AND dias_cobertura IS NULL",
@@ -551,7 +562,7 @@ def df(con, sql, params=()):
 
 TABLAS = ["usuarios", "parametros", "clientes", "servicios_cliente", "personas_mensuales", "categorias",
           "proveedores", "empleados", "raciones", "ventas_mensuales", "ventas_extra", "gastos", "gastos_fijos",
-          "presupuesto", "novedades_rol", "roles_cerrados", "descuentos", "sesiones"]  # primero las referenciadas
+          "presupuesto", "presupuesto_vigencia", "novedades_rol", "roles_cerrados", "descuentos", "sesiones"]  # primero las referenciadas
 
 
 def exportar_todo(con):
@@ -718,9 +729,42 @@ def obtener_o_crear_proveedor(con, nombre, categoria_id=None):
                        (nombre, categoria_id)).fetchone()[0]
 
 
-def presupuesto(con, cliente_id):
+CONCEPTOS_VIGENCIA = ["Materia Prima", "Mano de Obra", "Utilidad"]
+
+
+def presupuesto(con, cliente_id, periodo=None):
+    """% sobre ventas del cliente. 'Utilidad' es la meta de utilidad.
+    Con periodo: se aplican los cambios registrados desde un mes (el último vigente a ese mes gana)."""
     _, filas = _leer(con, "SELECT concepto, pct FROM presupuesto WHERE cliente_id=?", (cliente_id,))
-    return {concepto: pct for concepto, pct in filas}
+    valores = {concepto: pct for concepto, pct in filas}
+    _, meta = _leer(con, "SELECT meta_utilidad FROM clientes WHERE id=?", (cliente_id,))
+    valores["Utilidad"] = (meta[0][0] if meta else None) or 0.0
+    if periodo:
+        _, cambios = _leer(con, """SELECT concepto, pct FROM presupuesto_vigencia WHERE cliente_id=? AND desde<=?
+                                   ORDER BY desde""", (cliente_id, periodo))
+        for concepto, pct in cambios:
+            valores[concepto] = pct
+    return valores
+
+
+def vigencias(con, cliente_id):
+    """Cambios de presupuesto en formato ancho: una fila por mes 'desde'."""
+    _, filas = _leer(con, "SELECT desde, concepto, pct FROM presupuesto_vigencia WHERE cliente_id=? ORDER BY desde",
+                     (cliente_id,))
+    por_mes = {}
+    for desde, concepto, pct in filas:
+        por_mes.setdefault(desde, {})[concepto] = pct
+    return por_mes
+
+
+def guardar_vigencias(con, cliente_id, por_mes: dict):
+    con.execute("DELETE FROM presupuesto_vigencia WHERE cliente_id=?", (cliente_id,))
+    for desde, valores in por_mes.items():
+        for concepto, pct in valores.items():
+            if pct is not None:
+                con.execute("INSERT INTO presupuesto_vigencia (cliente_id, desde, concepto, pct) VALUES (?,?,?,?)",
+                            (cliente_id, desde, concepto, float(pct)))
+    con.commit()
 
 
 def guardar_presupuesto(con, cliente_id, valores: dict):

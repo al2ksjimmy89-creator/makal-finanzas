@@ -65,16 +65,20 @@ def pdf_rol(f, periodo, cliente):
     cedula = db.limpio(f.get("Cédula")) or "-"
     pdf.cell(0, 6, f"Cédula: {cedula}    Cargo: {f['Cargo'] or '-'}", new_x="LMARGIN", new_y="NEXT")
     pdf.cell(0, 6, f"Contrato: {f['Contrato']}", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 6, f"Días trabajados: {f['Días']:g} de {calc.dias_mes(periodo)}    Sueldo mensual: {_dinero(f['Sueldo'])}",
+    base = f.get("Base días") or calc.dias_mes(periodo)
+    pdf.cell(0, 6, f"Días pagados: {f['Días']:g} de {base:g}    Sueldo mensual: {_dinero(f['Sueldo'])}",
              new_x="LMARGIN", new_y="NEXT")
 
     _titulo_seccion(pdf, "INGRESOS")
     _fila(pdf, f"Sueldo por {f['Días']:g} días", f["Sueldo proporcional"])
     if f["Bono"]:
         _fila(pdf, "Bono de movilización", f["Bono"])
+    sup = f.get("Valor suplementarias") or 0
+    if sup:
+        _fila(pdf, f"Horas suplementarias 50% ({f['Horas suplementarias']:g} h)", sup)
     if f["Extras"]:
-        _fila(pdf, "Horas extras / otros pagos", f["Extras"])
-    ingresos = f["Sueldo proporcional"] + f["Bono"] + f["Extras"]
+        _fila(pdf, "Otros pagos", f["Extras"])
+    ingresos = f["Sueldo proporcional"] + f["Bono"] + f["Extras"] + sup
     _fila(pdf, "Total ingresos", ingresos, negrita=True)
 
     _titulo_seccion(pdf, "DESCUENTOS")

@@ -22,7 +22,11 @@ def mostrar(con, cliente, anio):
         return
 
     cerrados = t[t["Mes cerrado"]]
-    meta = 0.20 if todos else (cliente["meta_utilidad"] or 0)
+    # la meta puede cambiar desde un mes (Configuración → presupuesto por vigencia)
+    metas = [0.20 if todos else db.presupuesto(con, int(cliente["id"]), p).get("Utilidad", 0) for p in t["Periodo"]]
+    t["Meta"] = metas
+    cer = t[t["Mes cerrado"]]
+    meta = calc.pct((cer["Meta"] * cer["Ventas"]).sum(), cer["Ventas"].sum()) if len(cer) else metas[-1]
     ventas, utilidad = t["Ventas"].sum(), t["Utilidad Neta"].sum()
     costos = (t["Total Costos"] + t["Financiamiento"]).sum()
     banner(f"Resumen total {anio}", f"{nombre} · {len(t)} meses", "Utilidad acumulada", dinero(utilidad, 0))
@@ -54,7 +58,7 @@ def mostrar(con, cliente, anio):
         fig = go.Figure()
         fig.add_scatter(x=meses, y=t["Margen"] * 100, name="Margen %", mode="lines+markers", fill="tozeroy",
                         line=dict(color=CIAN, width=3, shape="spline"), fillcolor="rgba(20,194,236,.15)")
-        fig.add_scatter(x=meses, y=[meta * 100] * len(t), name="Meta", line=dict(color=ROSA, dash="dash"))
+        fig.add_scatter(x=meses, y=t["Meta"] * 100, name="Meta", line=dict(color=ROSA, dash="dash", shape="hv"))
         fig = estilo_figura(fig.update_layout(title="Margen de utilidad (%)"))
         fig.update_yaxes(tickprefix=None, ticksuffix="%")
         st.plotly_chart(fig, width="stretch")

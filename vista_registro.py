@@ -7,6 +7,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
+import calculos as calc
 import db
 from ui_comun import banner, dinero, md
 from vista_mes import _guardado, _version
@@ -71,6 +72,7 @@ def registrar_compra(con, cid, usuario):
 
 def registrar_raciones(con, cid, usuario):
     fecha = st.date_input("Fecha", db.hoy(), format="DD/MM/YYYY", key="rr_fecha")
+    st.caption(f"📅 {calc.fecha_larga(fecha)}")
     periodo = _periodo(fecha)
     serv = db.df(con, "SELECT * FROM servicios_cliente WHERE cliente_id=? AND activo=1 ORDER BY grupo, orden",
                  (cid,))
@@ -110,6 +112,7 @@ def registrar_raciones(con, cid, usuario):
 
 def registrar_venta(con, cid, usuario):
     fecha = st.date_input("Fecha", db.hoy(), format="DD/MM/YYYY", key="rv_fecha")
+    st.caption(f"📅 {calc.fecha_larga(fecha)}")
     tipo = st.selectbox("Tipo", db.TIPOS_VENTA_EXTRA, key="rv_tipo")
     v = _version("registro")
     detalle = st.text_input("Detalle (persona o evento)", key=f"rv_det_{v}")

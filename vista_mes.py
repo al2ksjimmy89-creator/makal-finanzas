@@ -8,8 +8,8 @@ import streamlit as st
 
 import calculos as calc
 import db
-from ui_comun import (CIAN, COLORES_BODEGA, GRIS, NEGRO, PALETA, ROSA, VERDE, banner, descargar_excel, dinero,
-                      dona, estilo_figura, md, porcentaje, tabla_pyg_html, tarjeta)
+from ui_comun import (AMBAR, CIAN, COLORES_BODEGA, GRIS, NEGRO, PALETA, ROSA, VERDE, banner, descargar_excel, dinero,
+                      estilo_figura, md, porcentaje, tabla_pyg_html, tarjeta)
 
 DINERO = st.column_config.NumberColumn(format="$%.2f", min_value=0.0)
 
@@ -87,8 +87,8 @@ def mostrar(con, cliente, periodo, solo_lectura=False):
 
 def dashboard(con, cliente, periodo, r):
     tv = r["total_ventas"]
-    meta = cliente["meta_utilidad"] or 0
-    ppto = db.presupuesto(con, int(cliente["id"]))
+    ppto = db.presupuesto(con, int(cliente["id"]), periodo)
+    meta = ppto.get("Utilidad", 0)
     margen = calc.pct(r["utilidad_neta"], tv)
 
     costos = r["costos"] + r["total_fin"]
@@ -125,9 +125,7 @@ def dashboard(con, cliente, periodo, r):
         else:
             st.info("Aún no hay ventas ni compras este mes.")
     with g2.container(border=True, key="caja_d_dona"):
-        st.plotly_chart(dona(["Materia prima", "Mano de obra", "Indirectos"],
-                             [r["total_mp"], r["total_mo"], r["indirectos"]], "Distribución de costos"),
-                        width="stretch")
+        distribucion_ventas(r)
 
     g1, g2 = st.columns([2, 3])
     with g1.container(border=True, key="caja_d_resumen"):
@@ -167,18 +165,94 @@ def dashboard(con, cliente, periodo, r):
             fig.update_yaxes(tickprefix=None)
             st.plotly_chart(fig, width="stretch")
 
+    historial_raciones(con, int(cliente["id"]), periodo)
+
+
+def distribucion_ventas(r):
+    """A dónde se va cada dólar vendido: los mismos % de ventas que muestran las tarjetas de arriba."""
+    tv = r["total_ventas"]
+    partes = [("Materia prima", r["total_mp"], CIAN), ("Mano de obra", r["total_mo"], ROSA),
+              ("Indirectos", r["indirectos"], NEGRO), ("Financiamiento", r["total_fin"], AMBAR)]
+    partes = [p for p in partes if p[1] > 0]
+    if tv > 0 and r["utilidad_neta"] >= 0:
+        partes.append(("Utilidad", r["utilidad_neta"], VERDE))
+        base, centro = tv, "ventas"
+    else:
+        base, centro = sum(p[1] for p in partes), "costos"
+    if not base:
+        st.info("Aún no hay ventas ni costos este mes.")
+        return
+    fig = go.Figure(go.Pie(labels=[p[0] for p in partes], values=[p[1] for p in partes], hole=.66, sort=False,
+                           marker=dict(colors=[p[2] for p in partes], line=dict(color="#fff", width=3)),
+                           text=[porcentaje(p[1] / base) for p in partes], textinfo="text",
+                           textfont=dict(color="#fff", size=12),
+                           hovertemplate="%{label}<br>$%{value:,.2f} · %{text}<extra></extra>"))
+    fig.update_layout(title="¿A dónde va cada dólar vendido?",
+                      annotations=[dict(text=f"<b>{dinero(base, 0)}</b><br>{centro}", showarrow=False,
+                                        font=dict(size=15, color=NEGRO))])
+    fig = estilo_figura(fig, 320)
+    fig.update_yaxes(tickprefix=None)
+    st.plotly_chart(fig, width="stretch")
+    if centro == "ventas":
+        st.caption("% sobre las ventas, igual que las tarjetas: materia prima + mano de obra + indirectos + "
+                   "utilidad = 100%.")
+    else:
+        st.caption("Mes en pérdida o sin ventas: se muestra el reparto de los costos (% sobre costos).")
+
+
+def historial_raciones(con, cid, periodo):
+    """Raciones totales mes a mes (últimos 12 meses hasta el mes elegido) para comparar la venta."""
+    h = calc.historial_raciones(con, cid, periodo)
+    if len(h) < 2:
+        return
+    with st.container(border=True, key="caja_d_hist_raciones"):
+        meses = [calc.MESES[int(p[5:]) - 1][:3] + " " + p[2:4] for p in h.index]
+        fig = go.Figure()
+        servicios = [c for c in h.columns if c not in calc.COLS_HIST_RAC]
+        for i, s in enumerate(servicios):
+            fig.add_bar(x=meses, y=h[s], name=s, marker_color=PALETA[i % len(PALETA)])
+        fig.add_scatter(x=meses, y=h["Ventas"], name="Ventas ($)", yaxis="y2", mode="lines+markers",
+                        line=dict(color=NEGRO, width=3, shape="spline"), marker=dict(size=8))
+        fig.add_scatter(x=meses, y=h["Raciones"], mode="text", text=h["Raciones"].map("{:,.0f}".format),
+                        textposition="top center", showlegend=False, hoverinfo="skip")
+        fig.update_layout(title="Historial: raciones servidas y ventas mes a mes", barmode="stack",
+                          yaxis2=dict(overlaying="y", side="right", showgrid=False, tickprefix="$",
+                                      rangemode="tozero"))
+        fig = estilo_figura(fig, 360)
+        fig.update_layout(yaxis=dict(tickprefix=None), yaxis2=dict(tickprefix="$"))
+        st.plotly_chart(fig, width="stretch")
+
+        t = h[["Raciones", "Raciones / día", "Ventas", "Venta por ración", "Var. raciones"]].copy()
+        t.insert(0, "Mes", [calc.nombre_mes(p) for p in h.index])
+        prom = h[h.index < periodo] if (h.index < periodo).any() else h
+        st.dataframe(t, hide_index=True, width="stretch", column_config={
+            "Raciones": st.column_config.NumberColumn(format="%,.0f"),
+            "Raciones / día": st.column_config.NumberColumn(format="%,.0f",
+                                                            help="Raciones ÷ días con servicio registrado"),
+            "Ventas": st.column_config.NumberColumn(format="$%,.2f"),
+            "Venta por ración": st.column_config.NumberColumn(format="$%.2f",
+                                                              help="Ventas del mes ÷ raciones (incluye ventas "
+                                                                   "adicionales y mensuales)"),
+            "Var. raciones": st.column_config.NumberColumn("Var. vs mes anterior", format="percent")})
+        actual = h.loc[periodo, "Raciones"] if periodo in h.index else None
+        if actual is not None:
+            ref = prom["Raciones"].mean()
+            st.caption(f"{calc.nombre_mes(periodo)}: {actual:,.0f} raciones vs promedio de los meses anteriores "
+                       f"{ref:,.0f} ({porcentaje(calc.pct(actual - ref, ref))}). Si el mes está en curso, compara "
+                       "con 'Raciones / día'.")
+
 
 # ================================================================ PyG
 
 def pestaña_pyg(con, cliente, periodo, r):
-    ppto = db.presupuesto(con, int(cliente["id"]))
+    ppto = db.presupuesto(con, int(cliente["id"]), periodo)
     t = calc.tabla_pyg(r)
     pres = {"Total Materia Prima": ppto.get("Materia Prima"), "Total Mano de Obra": ppto.get("Mano de Obra")}
     for n in r["categorias"][r["categorias"]["seccion"] == db.MP]["nombre"]:
         if ppto.get(n) is not None and ppto.get("Materia Prima"):
             pres[n] = ppto[n] * ppto["Materia Prima"]
-    if cliente["meta_utilidad"]:
-        pres["UTILIDAD FINAL NETA"] = cliente["meta_utilidad"]
+    if ppto.get("Utilidad"):
+        pres["UTILIDAD FINAL NETA"] = ppto["Utilidad"]
     st.html(tabla_pyg_html(t, pres))
     st.caption(f"Análisis al día {r['corte']} de {calc.dias_mes(periodo)}. Sueldos y gastos fijos proporcionales al día de corte. "
                "La columna Presupuesto es el % sobre ventas asignado al cliente.")
@@ -223,7 +297,7 @@ def editor_raciones(con, cid, periodo, grupo, serv):
     fechas = sorted({date(a, m, d) for d in range(1, monthrange(a, m)[1] + 1)} |
                     {date.fromisoformat(f) for f in existentes["fecha"]})
     nombres = list(serv["servicio"])
-    tabla = pd.DataFrame({"Fecha": fechas})
+    tabla = pd.DataFrame({"Fecha": fechas, "Día": [calc.fecha_larga(f) for f in fechas]})
     for s in nombres:
         mapa = existentes[existentes["servicio"] == s].set_index("fecha")["cantidad"].to_dict()
         tabla[s] = [mapa.get(f.isoformat(), 0) for f in fechas]
@@ -232,7 +306,8 @@ def editor_raciones(con, cid, periodo, grupo, serv):
     clave = f"rac_{cid}_{periodo}_{grupo}"
     editado = st.data_editor(
         tabla, hide_index=True, width="stretch", height=420, key=f"{clave}_{_version(clave)}",
-        column_config={"Fecha": st.column_config.DateColumn(disabled=True, format="DD/MM/YYYY"),
+        column_config={"Fecha": None,
+                       "Día": st.column_config.TextColumn("Fecha", disabled=True, pinned=True, width="medium"),
                        **{s: st.column_config.NumberColumn(min_value=0, step=1, format="%d") for s in nombres}})
     totales = {s: editado[s].sum() for s in nombres}
     st.write(md(" · ".join(f"**{s}:** {totales[s]:,.0f} = {dinero(totales[s] * precios[s])}" for s in nombres)))
@@ -634,7 +709,7 @@ def control_semanal(con, cid, periodo):
 
 
 def pestaña_materia_prima(con, cid, periodo, r):
-    ppto = db.presupuesto(con, cid)
+    ppto = db.presupuesto(con, cid, periodo)
     pct_mp = ppto.get("Materia Prima", 0.45)
     mp = r["categorias"][r["categorias"]["seccion"] == db.MP]
     base = r["total_ventas"] * pct_mp
@@ -699,9 +774,9 @@ CAMPOS_EMPLEADO = {"Nombre": "nombre", "Cargo": "cargo", "Cédula": "cedula", "S
                    "Bono mov. mensual": "bono", "Ingreso": "fecha_ingreso", "Salida": "fecha_salida",
                    "Contrato": "tipo_contrato", "Activo": "activo"}
 # Novedades de este mes:
-CAMPOS_MES = {"Días Lab.": "dias", "Otros pagos": "extras", "Descuento": "descuento",
-              "Observación": "observacion"}
-COLS_CALCULADAS = ["Total gasto (PyG)", "Valor a recibir"]
+CAMPOS_MES = {"Días Lab.": "dias", "Horas suplem. 50%": "horas_sup", "Otros pagos": "extras",
+              "Descuento": "descuento", "Observación": "observacion"}
+COLS_CALCULADAS = ["Valor suplem.", "Total gasto (PyG)", "Valor a recibir"]
 
 
 def tabla_nomina(con, cid, periodo, rol):
@@ -725,6 +800,8 @@ def tabla_nomina(con, cid, periodo, rol):
             "Sueldo": float(c["Sueldo"]) if c is not None else float(e["sueldo"] or 0),
             "Días Lab.": float(c["Días"]) if c is not None else 0.0,
             "Bono mov. mensual": float(e["bono"] or 0),
+            "Horas suplem. 50%": float(c["Horas suplementarias"]) if c is not None else 0.0,
+            "Valor suplem.": float(c["Valor suplementarias"]) if c is not None else 0.0,
             "Otros pagos": float(c["Extras"]) if c is not None else 0.0,
             "Ingreso": e["fecha_ingreso"], "Salida": e["fecha_salida"],
             "Descuento": float(c["Descuentos"]) if c is not None else 0.0,
@@ -754,6 +831,8 @@ def _valor_campo(campo, v):
         return float(v or 0)
     if campo == "extras":
         return float(v or 0)
+    if campo == "horas_sup":
+        return float(v) if v else None
     return v
 
 
@@ -766,7 +845,7 @@ def _guardar_novedad(con, eid, periodo, campos):
                     VALUES (?,?,{','.join('?' * len(cols))}) ON CONFLICT(empleado_id, periodo) DO UPDATE SET
                     {', '.join(f'{c}=excluded.{c}' for c in cols)}""", (eid, periodo, *campos.values()))
     con.execute("""DELETE FROM novedades_rol WHERE empleado_id=? AND periodo=? AND dias IS NULL
-                   AND COALESCE(extras,0)=0 AND descuento IS NULL AND observacion IS NULL
+                   AND COALESCE(extras,0)=0 AND horas_sup IS NULL AND descuento IS NULL AND observacion IS NULL
                    AND sueldo IS NULL AND bono IS NULL""", (eid, periodo))
 
 
@@ -830,7 +909,6 @@ def _guardar_cambios_nomina(con, cid, periodo, tabla, clave_widget, clave):
 
 def editor_nomina(con, cid, periodo, rol, cerrado):
     tabla = tabla_nomina(con, cid, periodo, rol)
-    dm = calc.dias_mes(periodo)
     clave = f"nomina_{cid}_{periodo}"
     clave_widget = f"{clave}_{_version(clave)}"
     if "error_nomina" in st.session_state:
@@ -841,8 +919,8 @@ def editor_nomina(con, cid, periodo, rol, cerrado):
         on_change=None if cerrado else _guardar_cambios_nomina,
         args=None if cerrado else (con, cid, periodo, tabla, clave_widget, clave),
         column_order=["Nº", "Nombre", "Cargo", "Cédula", "Sueldo", "Días Lab.", "Bono mov. mensual",
-                      "Otros pagos", "Ingreso", "Salida", "Descuento", *COLS_CALCULADAS, "Contrato", "Activo",
-                      "Observación"],
+                      "Horas suplem. 50%", "Valor suplem.", "Otros pagos", "Ingreso", "Salida", "Descuento",
+                      "Total gasto (PyG)", "Valor a recibir", "Contrato", "Activo", "Observación"],
         column_config={
             "empleado_id": None,
             "Nº": st.column_config.NumberColumn(width=40, pinned=True),
@@ -852,14 +930,20 @@ def editor_nomina(con, cid, periodo, rol, cerrado):
             "Sueldo": st.column_config.NumberColumn("Sueldo", format="$%.2f", min_value=0.0,
                                                     help="Sueldo mensual completo"),
             "Días Lab.": st.column_config.NumberColumn(
-                f"Días Lab. (de {dm})", min_value=0.0, max_value=float(dm), step=0.5, format="%g",
-                help=f"Días trabajados. Se calcula solo desde la fecha de ingreso hasta el día {dm} o la "
-                     "salida; escribe otro número si faltó o trabajó distinto. Bórralo para volver a automático."),
+                "Días a pagar (base 30)", min_value=0.0, max_value=30.0, step=0.5, format="%g",
+                help="Copia aquí 'Días a pagar' del Rol de pagos del Excel de asistencia. Mes completo = 30 "
+                     "(aunque el mes tenga 28 o 31). Vacío = automático desde la fecha de ingreso/salida."),
+            "Horas suplem. 50%": st.column_config.NumberColumn(
+                min_value=0.0, step=1.0, format="%g",
+                help="Copia 'Horas suplem. (50%)' del Excel: 1.5 en la asistencia = 4 h, 2 = 8 h. "
+                     "Se pagan a sueldo ÷ 240 × 1.5."),
+            "Valor suplem.": st.column_config.NumberColumn(format="$%.2f",
+                                                           help="Horas × sueldo ÷ 240 × 1.5"),
             "Bono mov. mensual": st.column_config.NumberColumn(format="$%.2f", min_value=0.0,
                                                                help="Bono mensual completo; se paga "
                                                                     "proporcional a los días."),
             "Otros pagos": st.column_config.NumberColumn(format="$%.2f", min_value=0.0,
-                                                         help="Horas extras u otro pago fijo de este mes"),
+                                                         help="Otro pago de este mes (no horas suplementarias)"),
             "Ingreso": st.column_config.DateColumn(format="DD/MM/YYYY"),
             "Salida": st.column_config.DateColumn(format="DD/MM/YYYY"),
             "Descuento": st.column_config.NumberColumn(format="$%.2f", min_value=0.0,
@@ -884,9 +968,10 @@ def editor_nomina(con, cid, periodo, rol, cerrado):
     if cerrado:
         st.caption("Rol cerrado: la tabla queda bloqueada. Reábrelo para editar.")
     else:
-        st.caption(f"Edita directo en la tabla: cada cambio se guarda solo y recalcula. Mes de **{dm} días**: "
-                   "Total gasto = sueldo × días ÷ días del mes + bono proporcional + otros pagos (+ beneficios de "
-                   "ley si es relación de dependencia). Para agregar a alguien usa la fila vacía del final; para "
+        st.caption("Edita directo en la tabla: cada cambio se guarda solo y recalcula. Se paga en **base 30** "
+                   "(mes comercial, igual que el Excel): Total gasto = sueldo ÷ 30 × días + bono proporcional + "
+                   "horas suplementarias (sueldo ÷ 240 × 1.5) + otros pagos (+ beneficios de ley si es relación "
+                   "de dependencia). Para agregar a alguien usa la fila vacía del final; para "
                    "eliminar, selecciona la fila y usa el ícono de basurero (si ya trabajó meses anteriores, "
                    "queda inactivo y deja de contar desde este mes). Los inactivos se ordenan al final.")
 
@@ -916,7 +1001,7 @@ def pestaña_mano_obra(con, cid, periodo, r):
     rol = r["rol"]
     cerrado = calc.rol_cerrado(con, cid, periodo)
     dm = calc.dias_mes(periodo)
-    ppto = db.presupuesto(con, cid)
+    ppto = db.presupuesto(con, cid, periodo)
     limite = r["total_ventas"] * ppto.get("Mano de Obra", 0)
     neto = rol["Neto a pagar"].sum() if len(rol) else 0
     c = st.columns(4)
@@ -931,8 +1016,13 @@ def pestaña_mano_obra(con, cid, periodo, r):
         st.success("Rol de este mes **cerrado**: se usan los días y sueldos guardados al cerrarlo.",
                    icon=":material/lock:")
     elif r["corte"] < dm:
-        st.info(f"Mes en curso: los días automáticos van hasta el día **{r['corte']}**. Al cerrar el rol se "
-                f"calculan los {dm} días del mes.", icon=":material/info:")
+        st.info(f"Mes en curso: el avance va al día **{r['corte']}** de {dm} (referencial). Al terminar el mes "
+                "se paga en base 30: copia los días a pagar y las horas suplementarias del Excel de asistencia "
+                "y cierra el rol.", icon=":material/info:")
+    else:
+        st.info("Copia del Rol de pagos del Excel: **Días a pagar** y **Horas suplem. (50%)** de cada persona, y "
+                "los descuentos. El Total gasto (PyG) debe cuadrar con el Excel antes de cerrar el rol.",
+                icon=":material/fact_check:")
     editor_nomina(con, cid, periodo, rol, cerrado)
 
     st.divider()

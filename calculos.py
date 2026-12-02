@@ -5,6 +5,10 @@ Regla general: cada mes se analiza con sus días reales (octubre 31, noviembre 3
 - Mes en curso: día de corte = día de hoy.
 Ventas y compras se toman tal como se registraron. Lo que es "por mes"
 (sueldos, bonos, gastos fijos) se calcula proporcional al día de corte.
+
+Rol de pagos: se paga en base 30 (mes comercial, igual que el Excel de asistencia):
+valor día = sueldo ÷ 30, valor hora = sueldo ÷ 240, mes completo = sueldo completo (28, 30 o 31 días).
+Mientras el mes está en curso, el avance se calcula con los días calendario (solo referencial).
 """
 from calendar import monthrange
 from datetime import date, timedelta
@@ -20,6 +24,14 @@ MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio",
 def nombre_mes(periodo):
     a, m = map(int, periodo.split("-"))
     return f"{MESES[m - 1]} {a}"
+
+
+DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+
+
+def fecha_larga(f):
+    """'Lunes 03 de noviembre'."""
+    return f"{DIAS_SEMANA[f.weekday()]} {f.day:02d} de {MESES[f.month - 1].lower()}"
 
 
 def dias_mes(periodo):
@@ -59,31 +71,48 @@ def rol_cerrado(con, cliente_id, periodo):
 
 
 def cerrar_rol(con, cliente_id, periodo):
-    """Congela el rol del mes: guarda días, sueldo, bono y descuento de cada persona que trabajó,
-    y los días que tuvo el mes (base del cálculo proporcional)."""
-    base = dias_mes(periodo)
-    rol = rol_de_pagos(con, cliente_id, periodo, base)
+    """Congela el rol del mes: guarda días (base 30), sueldo, bono, horas y descuento de cada persona."""
+    base = BASE_ROL
+    rol = rol_de_pagos(con, cliente_id, periodo, dias_mes(periodo))
     for _, f in rol.iterrows():
-        con.execute("""INSERT INTO novedades_rol (empleado_id, periodo, dias, extras, sueldo, bono, descuento)
-                       VALUES (?,?,?,?,?,?,?) ON CONFLICT(empleado_id, periodo) DO UPDATE SET
+        con.execute("""INSERT INTO novedades_rol (empleado_id, periodo, dias, extras, horas_sup, sueldo, bono,
+                       descuento) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(empleado_id, periodo) DO UPDATE SET
                        dias=excluded.dias, sueldo=excluded.sueldo, bono=excluded.bono,
                        descuento=excluded.descuento""",
-                    (int(f["empleado_id"]), periodo, f["Días"], f["Extras"], f["Sueldo"], f["Bono"],
-                     f["Descuentos"]))
+                    (int(f["empleado_id"]), periodo, f["Días"], f["Extras"], f["Horas suplementarias"] or None,
+                     f["Sueldo"], f["Bono"], f["Descuentos"]))
     con.execute("""INSERT INTO roles_cerrados (cliente_id, periodo, fecha_cierre, dias_base) VALUES (?,?,?,?)
                    ON CONFLICT (cliente_id, periodo) DO UPDATE SET fecha_cierre=excluded.fecha_cierre,
                    dias_base=excluded.dias_base""", (cliente_id, periodo, db.hoy().isoformat(), base))
     con.commit()
 
 
+BASE_ROL = 30          # mes comercial
+HORAS_MES = 240        # 30 días × 8 horas
+RECARGO_SUP = 0.5      # horas suplementarias al 50%
+
+
 def base_dias_rol(con, cliente_id, periodo):
-    """Días con que se prorratea el rol: los del mes; en un mes que se cerró con la regla anterior
-    (sin días guardados) se respetan los 30 de entonces para no cambiar meses pasados."""
+    """Días con que se paga el rol. Mes cerrado: los que se guardaron al cerrarlo (los meses viejos no
+    cambian). Mes abierto: 30 (mes comercial)."""
     if rol_cerrado(con, cliente_id, periodo):
         guardado = db.valor(con, "SELECT dias_base FROM roles_cerrados WHERE cliente_id=? AND periodo=?",
                             (cliente_id, periodo))
         return float(guardado) if guardado else 30.0
-    return float(dias_mes(periodo))
+    return float(BASE_ROL)
+
+
+def dias_contrato_30(ini, fin, dm):
+    """Días a pagar en base 30 entre el día ini y fin del mes (igual que el Excel de asistencia):
+    mes completo = 30; si sale el último día del mes cuenta hasta 30; un día 31 no suma."""
+    if ini is None or fin is None or ini > dm or fin < 1:
+        return 0.0
+    hasta = BASE_ROL if fin >= dm else min(fin, BASE_ROL)
+    return float(max(0, hasta - min(ini, BASE_ROL) + 1))
+
+
+def valor_suplementarias(horas, sueldo):
+    return (horas or 0) * (sueldo or 0) / HORAS_MES * (1 + RECARGO_SUP)
 
 
 def reabrir_rol(con, cliente_id, periodo):
@@ -111,18 +140,29 @@ def rol_de_pagos(con, cliente_id, periodo, corte):
         # None = no trabajó este mes (ingresó después o salió antes)
         ini = _indice_dia(ingreso, periodo, 1, None) if ingreso else 1
         fin = _indice_dia(salida, periodo, None, dm) if salida else dm
-        dias_auto = 0.0 if ini is None or fin is None else max(0.0, min(fin, corte) - ini + 1)
+        mes_completo = cerrado or corte >= dm
+        if ini is None or fin is None:
+            dias_auto = 0.0
+        elif mes_completo:
+            dias_auto = dias_contrato_30(ini, fin, dm)                  # base 30
+        else:
+            dias_auto = max(0.0, min(fin, corte) - ini + 1)            # avance con días calendario
         if not salida and pd.notna(e["activo"]) and not e["activo"]:
             dias_auto = 0.0  # inactivo sin fecha de salida: solo cuenta si se le escriben días
 
         n = nov.loc[e["id"]] if e["id"] in nov.index else None
 
         def de_novedad(campo):
-            return float(n[campo]) if n is not None and pd.notna(n[campo]) else None
+            return float(n[campo]) if n is not None and campo in n.index and pd.notna(n[campo]) else None
 
-        dias = de_novedad("dias") if de_novedad("dias") is not None else dias_auto
+        dias_manual = de_novedad("dias")
+        dias = dias_manual if dias_manual is not None else dias_auto
+        # días escritos a mano (del Excel) o mes completo: base 30; mes en curso automático: días del mes
+        base_fila = base if (mes_completo or dias_manual is not None) else float(dm)
         extras = de_novedad("extras") or 0.0
+        horas_sup = de_novedad("horas_sup") or 0.0
         sueldo = de_novedad("sueldo") if de_novedad("sueldo") is not None else (e["sueldo"] or 0)
+        valor_sup = valor_suplementarias(horas_sup, sueldo)
         bono_fijo = de_novedad("bono")  # bono ya pagado en un mes cerrado (no se prorratea)
 
         # Descuentos: solo bajan lo que se paga al trabajador. No cambian el costo del PyG
@@ -142,13 +182,13 @@ def rol_de_pagos(con, cliente_id, periodo, corte):
             cuotas_mes = [("Descuento del mes", descuento_manual)] if descuento_manual else []
             descuento_total = descuento_manual
 
-        if dias <= 0 and extras == 0 and descuento_total == 0:
+        if dias <= 0 and extras == 0 and horas_sup == 0 and descuento_total == 0:
             continue
 
-        prop = dias / base
+        prop = min(dias / base_fila, 1.0) if base_fila else 0.0
         sueldo_p = sueldo * prop
         bono_p = bono_fijo if bono_fijo is not None else (e["bono"] or 0) * prop
-        gravable = sueldo_p + extras
+        gravable = sueldo_p + extras + valor_sup
         iess = d13 = d14 = vac = fondos = iess_personal = 0.0
         if e["tipo_contrato"] == "Relación de dependencia":
             iess = gravable * p["iess_patronal"]
@@ -159,11 +199,12 @@ def rol_de_pagos(con, cliente_id, periodo, corte):
             if ingreso and (inicio_mes - date.fromisoformat(ingreso[:10])).days >= 365:
                 fondos = gravable * p["fondos_reserva"]
 
-        devengado = sueldo_p + bono_p + extras
+        devengado = sueldo_p + bono_p + extras + valor_sup
         filas.append({
             "empleado_id": e["id"], "Nombre": e["nombre"], "Cargo": e["cargo"], "Cédula": e["cedula"],
-            "Contrato": e["tipo_contrato"], "Sueldo": sueldo, "Días": round(dias, 2),
+            "Contrato": e["tipo_contrato"], "Sueldo": sueldo, "Días": round(dias, 2), "Base días": base_fila,
             "Sueldo proporcional": sueldo_p, "Bono": bono_p, "Extras": extras,
+            "Horas suplementarias": horas_sup, "Valor suplementarias": valor_sup,
             "Aporte patronal": iess, "Décimos": d13 + d14, "Vacaciones": vac, "Fondos reserva": fondos,
             "IESS personal": iess_personal, "Descuentos": descuento_total,
             "Costo empresa": devengado + iess + d13 + d14 + vac + fondos,
@@ -436,6 +477,31 @@ def raciones_por_servicio(con, cliente_id, periodo):
                  (cliente_id, periodo))
 
 
+COLS_HIST_RAC = ["Raciones", "Días", "Raciones / día", "Ventas", "Venta por ración", "Var. raciones"]
+
+
+def historial_raciones(con, cliente_id, periodo, meses=12):
+    """Raciones por servicio mes a mes (hasta `periodo`, últimos `meses`) con las ventas totales de cada mes."""
+    desde = db.sumar_meses(periodo, -(meses - 1))
+    d = db.df(con, """SELECT periodo, servicio, SUM(cantidad) AS cantidad, COUNT(DISTINCT fecha) AS dias
+                      FROM raciones WHERE cliente_id=? AND periodo BETWEEN ? AND ? AND cantidad>0
+                      GROUP BY periodo, servicio""", (cliente_id, desde, periodo))
+    if d.empty:
+        return pd.DataFrame()
+    orden = {"Desayuno": 0, "Refrigerio": 1, "Almuerzo": 2, "Merienda": 3, "Cena": 4}
+    t = d.pivot_table(index="periodo", columns="servicio", values="cantidad", aggfunc="sum", fill_value=0)
+    t = t[sorted(t.columns, key=lambda s: (orden.get(s, 9), s))]
+    t["Raciones"] = t.sum(axis=1)
+    t["Días"] = db.df(con, """SELECT periodo, COUNT(DISTINCT fecha) AS dias FROM raciones
+                              WHERE cliente_id=? AND periodo BETWEEN ? AND ? AND cantidad>0 GROUP BY periodo""",
+                      (cliente_id, desde, periodo)).set_index("periodo")["dias"]
+    t["Raciones / día"] = t["Raciones"] / t["Días"].where(t["Días"] > 0)
+    t["Ventas"] = [sum(m for _, m in ventas(con, cliente_id, p)) for p in t.index]
+    t["Venta por ración"] = t["Ventas"] / t["Raciones"].where(t["Raciones"] > 0)
+    t["Var. raciones"] = t["Raciones"].pct_change()
+    return t.sort_index()
+
+
 def ultimo_dia_con_ventas(con, cliente_id, periodo):
     f = db.valor(con, """SELECT MAX(fecha) FROM raciones WHERE cliente_id=? AND periodo=? AND cantidad>0""",
                  (cliente_id, periodo))
@@ -485,6 +551,7 @@ def pyg(con, cliente_id, periodo, corte=None):
     rol = rol_de_pagos(con, cliente_id, periodo, corte)
     mo = {
         "Sueldos y bonos": float((rol["Sueldo proporcional"] + rol["Bono"] + rol["Extras"]).sum()) if len(rol) else 0.0,
+        "Horas suplementarias (50%)": float(rol["Valor suplementarias"].sum()) if len(rol) else 0.0,
         "Aporte patronal IESS": float(rol["Aporte patronal"].sum()) if len(rol) else 0.0,
         "Beneficios sociales (décimos)": float(rol["Décimos"].sum()) if len(rol) else 0.0,
         "Vacaciones": float(rol["Vacaciones"].sum()) if len(rol) else 0.0,

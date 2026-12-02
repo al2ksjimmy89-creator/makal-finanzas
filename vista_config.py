@@ -229,6 +229,77 @@ def clientes(con):
         db.guardar_presupuesto(con, cid, nuevo)
         _guardado(f"ppto_{cid}")
 
+    presupuesto_por_vigencia(con, cid)
+
+
+def historico_pct(con, cid):
+    """% sobre ventas de cada mes cerrado con datos: base para ajustar el presupuesto con la realidad."""
+    filas = []
+    for p in calc.periodos_con_datos(con, cid):
+        if calc.dia_corte(p) < calc.dias_mes(p):
+            continue
+        r = calc.pyg(con, cid, p)
+        tv = r["total_ventas"]
+        if not tv:
+            continue
+        filas.append({"Periodo": p, "Mes": calc.nombre_mes(p), "Ventas": tv, "MO $": r["total_mo"],
+                      "Materia Prima": r["total_mp"] / tv, "Mano de Obra": r["total_mo"] / tv,
+                      "Indirectos": (r["indirectos"] + r["total_fin"]) / tv, "Utilidad": r["utilidad_neta"] / tv})
+    return pd.DataFrame(filas)
+
+
+def presupuesto_por_vigencia(con, cid):
+    st.markdown("**Cambios de presupuesto desde un mes** (aumentos de sueldo, nueva meta de utilidad…)")
+    st.caption("Cada fila rige desde ese mes hasta el siguiente cambio; los meses anteriores conservan su "
+               "presupuesto. Deja vacío lo que no cambia. Valores en % sobre ventas.")
+    vig = db.vigencias(con, cid)
+    tabla = pd.DataFrame([{"Desde (AAAA-MM)": d, **{c: (v.get(c) * 100 if v.get(c) is not None else None)
+                                                    for c in db.CONCEPTOS_VIGENCIA}} for d, v in vig.items()],
+                         columns=["Desde (AAAA-MM)", *db.CONCEPTOS_VIGENCIA])
+    clave = f"vig_{cid}"
+    ed = st.data_editor(tabla, hide_index=True, width="stretch", num_rows="dynamic",
+                        key=f"{clave}_{_version(clave)}", column_config={
+                            "Desde (AAAA-MM)": st.column_config.TextColumn(required=True, validate=r"^\d{4}-\d{2}$"),
+                            "Materia Prima": st.column_config.NumberColumn("Materia prima %", format="%.1f%%",
+                                                                           min_value=0.0, max_value=100.0),
+                            "Mano de Obra": st.column_config.NumberColumn("Mano de obra %", format="%.1f%%",
+                                                                          min_value=0.0, max_value=100.0),
+                            "Utilidad": st.column_config.NumberColumn("Meta utilidad %", format="%.1f%%",
+                                                                      min_value=0.0, max_value=100.0)})
+    if st.button("💾 Guardar cambios por mes", key=f"g_{clave}"):
+        nuevos = {}
+        for _, f in ed.iterrows():
+            desde = db.limpio(f["Desde (AAAA-MM)"])
+            if desde:
+                nuevos[str(desde).strip()] = {c: float(f[c]) / 100 for c in db.CONCEPTOS_VIGENCIA
+                                              if db.limpio(f[c]) is not None}
+        db.guardar_vigencias(con, cid, nuevos)
+        _guardado(clave)
+
+    if not st.toggle("Ver histórico real de los meses cerrados (para decidir los valores)", key=f"ver_hist_{cid}"):
+        return
+    h = historico_pct(con, cid)
+    if h.empty:
+        st.info("Aún no hay meses cerrados con ventas.")
+        return
+    with st.container(border=True, key=f"caja_hist_{cid}"):
+        desde = st.selectbox("Promediar desde", list(h["Periodo"]), index=0, key=f"hist_desde_{cid}",
+                             format_func=calc.nombre_mes)
+        sel = h[h["Periodo"] >= desde]
+        tv = sel["Ventas"].sum()
+        prom = {c: (sel[c] * sel["Ventas"]).sum() / tv for c in ("Materia Prima", "Mano de Obra", "Indirectos",
+                                                                  "Utilidad")}
+        vista = h.drop(columns=["Periodo"]).copy()
+        vista.loc[len(vista)] = {"Mes": f"PROMEDIO desde {calc.nombre_mes(desde)}", "Ventas": sel["Ventas"].mean(),
+                                 "MO $": sel["MO $"].mean(), **prom}
+        st.dataframe(vista, hide_index=True, width="stretch", column_config={
+            "Ventas": st.column_config.NumberColumn(format="$%,.0f"),
+            "MO $": st.column_config.NumberColumn("Mano de obra $", format="$%,.0f"),
+            **{c: st.column_config.NumberColumn(c + " %", format="percent")
+               for c in ("Materia Prima", "Mano de Obra", "Indirectos", "Utilidad")}})
+        st.caption("Promedio ponderado por ventas. Indirectos incluye financiamiento. Ojo: bajar la meta al "
+                   "promedio histórico también acepta como normales los sobrecostos de materia prima.")
+
 
 # ---------------------------------------------------------------- proveedores y categorías
 
