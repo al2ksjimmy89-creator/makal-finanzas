@@ -934,7 +934,7 @@ def editor_nomina(con, cid, periodo, rol, cerrado):
                 help="Copia aquí 'Días a pagar' del Rol de pagos del Excel de asistencia. Mes completo = 30 "
                      "(aunque el mes tenga 28 o 31). Vacío = automático desde la fecha de ingreso/salida."),
             "Horas suplem. 50%": st.column_config.NumberColumn(
-                min_value=0.0, step=1.0, format="%g",
+                min_value=0.0, step=0.01, format="%g",
                 help="Copia 'Horas suplem. (50%)' del Excel: 1.5 en la asistencia = 4 h, 2 = 8 h. "
                      "Se pagan a sueldo ÷ 240 × 1.5."),
             "Valor suplem.": st.column_config.NumberColumn(format="$%.2f",
