@@ -8,6 +8,7 @@ Las consultas se escriben una sola vez (con ?) y valen para los dos.
 """
 import os
 import shutil
+import time
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -517,7 +518,9 @@ def respaldo_diario(guardar=30):
 # ---------------------------------------------------------------- caché de lecturas
 # En la nube cada consulta viaja hasta Supabase. Las lecturas se guardan en memoria y se descartan
 # en cuanto alguien guarda algo (cualquier INSERT/UPDATE/DELETE sube la "versión" de los datos).
-_VERSION = {"n": 0}
+# n sube con cada escritura; "arranque" distingue cada vez que se carga el código (al publicar una versión
+# nueva el contador vuelve a 0 y sin esto la memoria podría devolver consultas viejas)
+_VERSION = {"n": 0, "arranque": time.time_ns()}
 _ESCRITURAS = ("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "REPLAC")
 
 
@@ -552,7 +555,7 @@ def _leer(con, sql, params):
         def _cache(_con, sql, params, version):
             return _consultar(_con, sql, params)
         _consultar_cache = _cache
-    return _consultar_cache(con, sql, params, _VERSION["n"])
+    return _consultar_cache(con, sql, params, (_VERSION["arranque"], _VERSION["n"]))
 
 
 def df(con, sql, params=()):
