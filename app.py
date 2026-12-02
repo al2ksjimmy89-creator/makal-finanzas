@@ -22,14 +22,15 @@ aplicar_estilo()
 
 
 @st.cache_resource
-def preparar_base():
-    """Una sola vez al arrancar el servidor: crea/actualiza tablas y hace el respaldo del día."""
+def preparar_base(version_esquema):
+    """Al arrancar el servidor (y cada vez que cambia la estructura de la base): crea/actualiza tablas
+    y hace el respaldo del día."""
     db.inicializar().close()
     db.respaldo_diario()
     return True
 
 
-preparar_base()
+preparar_base(len(db.ESQUEMA))
 @st.cache_resource
 def conexion_nube():
     """En la nube todos comparten UNA conexión (Supabase gratis permite pocas a la vez)."""
