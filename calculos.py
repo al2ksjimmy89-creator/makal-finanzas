@@ -185,7 +185,7 @@ def rol_de_pagos(con, cliente_id, periodo, corte):
         if dias <= 0 and extras == 0 and horas_sup == 0 and descuento_total == 0:
             continue
 
-        prop = min(dias / base_fila, 1.0) if base_fila else 0.0
+        prop = dias / base_fila if base_fila else 0.0  # sin tope: meses viejos pagaron días extra así
         sueldo_p = sueldo * prop
         bono_p = bono_fijo if bono_fijo is not None else (e["bono"] or 0) * prop
         gravable = sueldo_p + extras + valor_sup
